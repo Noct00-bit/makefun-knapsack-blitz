@@ -272,11 +272,30 @@ def solve_case(items, W):
 
     # Frontier first when it is projected to beat the best DP; it aborts
     # to that DP (or meet-in-the-middle) if its frontier grows too large.
+    # Measured: random cases use ~0.1*n*W frontier visits, correlated
+    # v~w cases ~1.15*n*W (frontier saturates near W states). The v2
+    # budget caps the projection at n*W//3 for W<=2000 (and best_ops//3
+    # above that) so correlated cases abort early instead of burning
+    # most of the time cap in a doomed frontier run, while random
+    # cases still finish in the frontier.
+    frontier_aborted = False
     if best_ops > 8000:
         hard_cap = 6000 if n <= 36 else 1 << 62
-        ans = solve_frontier(items, W, best_ops // 2, hard_cap)
+        budget = (min(best_ops // 2, n * W // 3) if W <= 2000
+                  else best_ops // 3)
+        ans = solve_frontier(items, W, budget, hard_cap)
         if ans is not None:
             return ans
+        frontier_aborted = True
+    # Plain slice DP after a frontier abort, only when it is not
+    # clearly beaten by grouped capacity DP (cap_ops) or value DP
+    # (val_ops); otherwise those paths below are faster.
+    if (frontier_aborted and n * W <= 600000
+            and cap_ops * 2 >= n * W and n * W <= val_ops * 3):
+        dp = [0] * (W + 1)
+        for w, v in items:
+            _cap_slice(dp, W, w, v)
+        return dp[W]
     if mitm_ops is not None and mitm_ops <= cap_ops and mitm_ops <= val_ops:
         return solve_mitm(items, W)
     if cap_ops <= val_ops:
