@@ -232,6 +232,106 @@ def solve_mitm(items, W):
     return max((x & _MASK40) + pv[br(pw, W - (x >> 40)) - 1] for x in left)
 
 
+def solve_core_bnb(items, W, node_cap, dp_ops=0):
+    # Branch and bound on the LP core: items sorted by value density, the
+    # break item b splits the LP fill; reduced-cost fixing (exact integer
+    # form) decides every item whose flip loss exceeds the LP gap, and the
+    # search branches only on the remaining core with the fractional bound.
+    # Returns None when the node budget runs out (caller falls back).
+    its = sorted(items, key=lambda x: x[1] / x[0], reverse=True)
+    n = len(its)
+    ws = [w for w, v in its]
+    vs = [v for w, v in its]
+    pw = [0] * (n + 1)
+    pv = [0] * (n + 1)
+    for i in range(n):
+        pw[i + 1] = pw[i] + ws[i]
+        pv[i + 1] = pv[i] + vs[i]
+    best = 0
+    cap = W
+    for i in range(n):
+        if ws[i] <= cap:
+            cap -= ws[i]
+            best += vs[i]
+    b = bisect_right(pw, W, 1, n + 1) - 1
+    if b >= n:
+        return best
+    rem = W - pw[b]
+    wb = ws[b]
+    vb = vs[b]
+    gap_wb = (pv[b] - best) * wb + vb * rem
+    core_w = []
+    core_v = []
+    fixed_val = 0
+    fixed_w = 0
+    for i in range(n):
+        rc = vs[i] * wb - vb * ws[i]
+        if rc < 0:
+            rc = -rc
+        if rc <= gap_wb:
+            core_w.append(ws[i])
+            core_v.append(vs[i])
+        elif i < b:
+            fixed_val += vs[i]
+            fixed_w += ws[i]
+    m = len(core_w)
+    if m > 30 and dp_ops <= 4000000:
+        # A core spanning only a few density classes (spanner-like) makes
+        # the fractional bound too weak to prune; when the DP fallback is
+        # affordable, skip the search instead of burning the node budget.
+        # A single density class (subset-sum-like) keeps an exact bound.
+        from math import gcd
+        dens = set()
+        for i in range(m):
+            g = gcd(core_v[i], core_w[i])
+            dens.add((core_v[i] // g, core_w[i] // g))
+            if len(dens) > 12:
+                break
+        if 2 <= len(dens) <= 12:
+            return None
+    Wc = W - fixed_w
+    cpw = [0] * (m + 1)
+    cpv = [0] * (m + 1)
+    for i in range(m):
+        cpw[i + 1] = cpw[i] + core_w[i]
+        cpv[i + 1] = cpv[i] + core_v[i]
+    cbest = 0
+    cap = Wc
+    for i in range(m):
+        if core_w[i] <= cap:
+            cap -= core_w[i]
+            cbest += core_v[i]
+    need = best - fixed_val
+    if cbest < need:
+        cbest = need
+    nodes = 0
+    stack = [(0, Wc, 0)]
+    br = bisect_right
+    while stack:
+        i, cap, val = stack.pop()
+        nodes += 1
+        if nodes > node_cap:
+            return None
+        if i == m:
+            if val > cbest:
+                cbest = val
+            continue
+        j = br(cpw, cpw[i] + cap, i + 1, m + 1) - 1
+        base = val + (cpv[j] - cpv[i])
+        if j < m:
+            remc = cap - (cpw[j] - cpw[i])
+            if base * core_w[j] + core_v[j] * remc <= cbest * core_w[j]:
+                continue
+        elif base <= cbest:
+            continue
+        if core_w[i] <= cap:
+            stack.append((i + 1, cap, val))
+            stack.append((i + 1, cap - core_w[i], val + core_v[i]))
+        else:
+            stack.append((i + 1, cap, val))
+    return fixed_val + cbest
+
+
 def solve_case(items, W):
     # items already filtered: w <= W, v > 0
     n = len(items)
@@ -270,7 +370,22 @@ def solve_case(items, W):
     if mitm_ops is not None and mitm_ops < best_ops:
         best_ops = mitm_ops
 
-    # Frontier first when it is projected to beat the best DP; it aborts
+    # Core branch-and-bound first when the DP estimate is large enough for
+    # it to win; its node budget scales with that estimate so a hard core
+    # costs at most a bounded fraction of the DP it replaces. Skipped when
+    # grouped value DP is already cheap. Measured (v3 spike): p1 practice
+    # cases ~11x faster, correlated ~27x, strongcorr neutral via fallback.
+    if n > 36 and best_ops > 30000 and not (val_ops <= 60000 and val_ops < cap_ops):
+        cap_nodes = best_ops // 25
+        if cap_nodes < 20000:
+            cap_nodes = 20000
+        if cap_nodes > 100000:
+            cap_nodes = 100000
+        ans = solve_core_bnb(items, W, cap_nodes, best_ops)
+        if ans is not None:
+            return ans
+
+    # Frontier next when it is projected to beat the best DP; it aborts
     # to that DP (or meet-in-the-middle) if its frontier grows too large.
     # Measured: random cases use ~0.1*n*W frontier visits, correlated
     # v~w cases ~1.15*n*W (frontier saturates near W states). The v2
